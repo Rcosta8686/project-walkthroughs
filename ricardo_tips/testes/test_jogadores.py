@@ -416,3 +416,12 @@ def test_multipla_usa_a_forma():
     assert antes == pytest.approx(0.85, abs=0.01)
     assert cands["1+ remates"] == pytest.approx(1 - 1 / 2.9, abs=0.001)
     assert cands["1+ remates"] < 0.70
+
+
+def test_dispersao_muito_alta_nao_fica_presa_no_limite():
+    """Remates a baliza/amarelos: a maioria dos jogadores quase nunca, uns poucos
+    muitas vezes - dispersao alta (nos dados reais ficava presa em 4.2)."""
+    m = jg.calcular(_pares_dispersos(n=4000, a=7.0, seed=8, mercado="sot"), agora=AGORA)
+    assert "sot" in m.ativos_forma
+    _, a = m.forma_de("sot")
+    assert a > 4.5
