@@ -325,3 +325,94 @@ def test_multipla_com_equipas_e_cartoes_do_jogo():
     seg = mj.montar(cands, n=4, p_min=0.65, p_max=0.85)
     assert len(seg) <= 2 and len({s.player_id for s in seg}) == len(seg)   # 2 por jogo
     assert mj.candidatas_equipas(None, ("A", "B"), (1, 2), "x", 1) == []
+
+
+def _poisson(rnd, lam):
+    limite, k, prob = pow(2.718281828, -lam), 0, 1.0
+    while True:
+        prob *= rnd.random()
+        if prob <= limite:
+            return k
+        k += 1
+
+
+def _pares_dispersos(n=3000, a=1.0, seed=11, mercado="remates"):
+    """O modelo acerta na media de cada jogador, mas os numeros variam de jogo
+    para jogo (binomial negativa): o Poisson promete demais nas probabilidades altas."""
+    rnd = random.Random(seed)
+    out = []
+    for i in range(n):
+        lam = rnd.uniform(0.2, 3.0)
+        taxa = rnd.gammavariate(1 / a, a * lam) if a > 0 else lam
+        out.append({"mercado": mercado, "janela": 60, "lam": lam,
+                    "real": float(_poisson(rnd, taxa)),
+                    "data": AGORA - timedelta(hours=n - i), "event_id": i})
+    return out
+
+
+def test_prob_ge_binomial_negativa():
+    import math
+    assert jg.prob_ge(1.3, 2, 0.0) == pytest.approx(jg._poisson_ge(1.3, 2))
+    assert jg.prob_ge(1.5, 1, 1.0) == pytest.approx(1 - 1 / 2.5)          # geometrica
+    # a soma das probabilidades bate com a media pedida
+    lam, a = 2.0, 0.7
+    pmf = [jg.prob_ge(lam, x, a) - jg.prob_ge(lam, x + 1, a) for x in range(80)]
+    assert sum(pmf) == pytest.approx(1.0, abs=1e-6)
+    assert sum(x * p for x, p in enumerate(pmf)) == pytest.approx(lam, rel=1e-3)
+    assert jg.prob_ge(2.0, 1, 1.0) < jg.prob_ge(2.0, 1, 0.0)              # mais largo
+    assert jg.prob_ge(0.0, 1, 1.0) == 0.0 and jg.prob_ge(2.0, 0, 1.0) == 1.0
+    assert math.isclose(jg.prob_ge(1.0, 3, 1e-9), jg._poisson_ge(1.0, 3))
+
+
+def test_aprende_que_os_jogadores_variam_de_jogo_para_jogo():
+    m = jg.calcular(_pares_dispersos(), agora=AGORA)
+    assert "remates" in m.ativos_forma
+    s, a = m.forma_de("remates")
+    assert 0.6 <= a <= 1.5                       # a verdadeira e 1.0
+    assert 0.75 <= m.mult("remates", 62) * s <= 1.15   # fase x forma
+    assert m.brier_forma["remates"][1] < m.brier_forma["remates"][0]
+    # nas probabilidades altas, o prometido bate com o que acontece
+    for nome, f in m.faixas["remates"].items():
+        if f.n >= 60:
+            assert abs(f.p_media - f.real) < 0.07, (nome, f.p_media, f.real)
+    txt = jg.formatar(m)
+    assert "forma: varia de jogo para jogo" in txt and "os antigos 85% passam a" in txt
+
+
+def test_com_poisson_a_forma_nao_liga():
+    m = jg.calcular(_pares_dispersos(a=0.0, seed=4), agora=AGORA)
+    assert "remates" not in m.ativos_forma
+    assert "forma: Poisson chega" in jg.formatar(m)
+
+
+def test_aplicar_e_guardar_o_lam_antes_das_correccoes(bd, tmp_path):
+    from apostas.utils.db import abrir_sessao
+    from apostas.utils.schema import PrevisaoJogadorLive as PJL
+    med = jg.Medicao(ativos=["sot"], mults={"sot": {"60": 1.5}},
+                     ativos_forma=["sot"], forma={"sot": [0.8, 1.0]})
+    pj = jg.PrevJogador(1, "Avancado", "casa", "F", "sot", 0, 1.0)
+    med.aplicar(pj, 62)
+    assert pj.lam == pytest.approx(1.2) and pj.fator == pytest.approx(1.2) and pj.disp == 1.0
+    assert pj.p_mais(1) == pytest.approx(1 - 1 / 2.2)
+    assert med.prob("sot", 1.0, 62) == pytest.approx(pj.p_mais(1))
+    with abrir_sessao() as s:
+        jg.registar(s, 7, 62, [pj], {"casa": "Porto"})
+    with abrir_sessao() as s:
+        assert s.query(PJL).one().lam == pytest.approx(1.0)      # bruto, sem as correccoes
+    jg.gravar(med, tmp_path / "j.json")
+    lido = jg.ler(tmp_path / "j.json")
+    assert lido.forma_de("sot") == (0.8, 1.0) and lido.forma_de("remates") == (1.0, 0.0)
+
+
+def test_multipla_usa_a_forma():
+    """'1+ remate' que o Poisson dava a 85% fica mais baixo com a dispersao."""
+    import multipla_jogadores as mj
+    lam = 1.9
+    med = jg.Medicao(ativos_forma=["remates"], forma={"remates": [1.0, 1.0]})
+    pj = jg.PrevJogador(1, "A", "casa", "F", "remates", 0, lam)
+    antes = pj.p_total(1)
+    med.aplicar(pj, 0)
+    cands = {c.descricao: c.p for c in mj.candidatas([pj], "X–Y", 7)}
+    assert antes == pytest.approx(0.85, abs=0.01)
+    assert cands["1+ remates"] == pytest.approx(1 - 1 / 2.9, abs=0.001)
+    assert cands["1+ remates"] < 0.70

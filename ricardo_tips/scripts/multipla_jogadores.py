@@ -225,7 +225,7 @@ def main() -> None:
         sot = ((pr.sot_casa or 4.2, pr.sot_fora or 4.2) if pr else (4.2, 4.2))
         prevs = jogadores.prever_pre_jogo(lineup, {}, hist, rem, sot)
         for pj in prevs:
-            pj.lam *= med.mult(pj.mercado, 0)
+            med.aplicar(pj, 0)    # multiplicador e forma aprendidos de noite
         try:
             with abrir_sessao() as s:   # medido de noite como o live
                 jogadores.registar(s, eid, 0, prevs, {"casa": casa.get("name") or "",

@@ -75,6 +75,29 @@ def _poisson_ge(lam: float, k: int) -> float:
     return max(0.0, min(1.0, 1.0 - acc))
 
 
+def prob_ge(lam: float, k: int, a: float = 0.0) -> float:
+    """P(X >= k) com media lam e variancia lam + a*lam^2 (binomial negativa).
+
+    a = 0 e o Poisson. Um jogador nao remata ao mesmo ritmo em todos os jogos
+    (sai aos 60', o jogo foge-lhe, o treinador muda): os numeros variam mais do
+    que o Poisson diz, e um '1+ remate a 85%' acontecia so ~70% das vezes."""
+    if k <= 0:
+        return 1.0
+    if lam <= 0:
+        return 0.0
+    if a <= 1e-6:
+        return _poisson_ge(lam, k)
+    if k == 1:
+        return max(0.0, min(1.0, 1.0 - (1.0 + a * lam) ** (-1.0 / a)))
+    r = 1.0 / a
+    log_q, log_1q = -math.log1p(a * lam), math.log(a * lam) - math.log1p(a * lam)
+    acc = 0.0
+    for x in range(k):
+        acc += math.exp(math.lgamma(x + r) - math.lgamma(r) - math.lgamma(x + 1)
+                        + r * log_q + x * log_1q)
+    return max(0.0, min(1.0, 1.0 - acc))
+
+
 def _amarelo(r) -> float:
     """Viu amarelo? (as estatisticas antigas nao o tinham: vem dos incidentes)."""
     if _n(getattr(r, "cards_amarelos", 0)) > 0 or getattr(r, "minuto_amarelo", None) is not None:
@@ -263,9 +286,13 @@ def registar(sess, estado_event_id: int, minuto: int, prevs: list["PrevJogador"]
     for p in prevs:
         if (p.id, p.mercado) in ja:
             continue
+        # Guarda-se o lam ANTES das correccoes da noite: a medicao seguinte aprende
+        # sempre sobre o mesmo modelo (antes, aprendia por cima da correccao e
+        # desfazia-a na noite a seguir).
+        bruto = p.lam / p.fator if p.fator > 0 else p.lam
         sess.add(PJL(event_id=int(estado_event_id), player_id=p.id, nome=p.nome[:100],
                      equipa=(equipas.get(p.lado) or "")[:100], pos=p.pos[:2], minuto=minuto,
-                     janela=janela, mercado=p.mercado, atual=p.atual, lam=round(p.lam, 4)))
+                     janela=janela, mercado=p.mercado, atual=p.atual, lam=round(bruto, 4)))
         ja.add((p.id, p.mercado))
         n += 1
     return n
@@ -283,13 +310,15 @@ class PrevJogador:
     atual: int
     lam: float           # o que ainda vai fazer ate ao fim (media)
     faltas: int = 0
+    disp: float = 0.0    # quanto varia de jogo para jogo (0 = Poisson), aprendido a noite
+    fator: float = 1.0   # correccoes da noite ja aplicadas ao lam (para guardar o bruto)
 
     def p_mais(self, k: int = 1) -> float:
-        return _poisson_ge(self.lam, k)
+        return prob_ge(self.lam, k, self.disp)
 
     def p_total(self, alvo: int) -> float:
         """Probabilidade de acabar com pelo menos `alvo` (ex: 2+ a baliza)."""
-        return _poisson_ge(self.lam, alvo - self.atual)
+        return prob_ge(self.lam, alvo - self.atual, self.disp)
 
 
 def fracao_fica(j: dict, minuto: int) -> float:
@@ -351,16 +380,18 @@ def prever_live(estado, prev, perfis: dict[int, PerfilJogador | None], historico
                 k = K_PARTE[m]
                 quota = (quota_pf * k + j.get(m, 0)) / (k + feitos[m])   # normal + este jogo
                 lam = resto[m] * quota * fica
+                pj = PrevJogador(j["id"], j["nome"], lado, pos, m, int(j.get(m, 0)),
+                                 lam, j.get("faltas", 0))
                 if medicao is not None:
-                    lam *= medicao.mult(m, minuto)
-                out.append(PrevJogador(j["id"], j["nome"], lado, pos, m, int(j.get(m, 0)),
-                                       lam, j.get("faltas", 0)))
+                    medicao.aplicar(pj, minuto)
+                out.append(pj)
             if not j.get("amarelo"):
                 lam = resto["cartao"] * pesos_cartao[j["id"]] / soma_cartao * fica
+                pj = PrevJogador(j["id"], j["nome"], lado, pos, "cartao", 0, lam,
+                                 j.get("faltas", 0))
                 if medicao is not None:
-                    lam *= medicao.mult("cartao", minuto)
-                out.append(PrevJogador(j["id"], j["nome"], lado, pos, "cartao", 0, lam,
-                                       j.get("faltas", 0)))
+                    medicao.aplicar(pj, minuto)
+                out.append(pj)
     return out
 
 
@@ -442,6 +473,11 @@ class Medicao:
     n_teste: dict[str, int] = field(default_factory=dict)
     brier: dict[str, list[float]] = field(default_factory=dict)        # [sem, com] camada
     calculado_em: str = ""
+    # Forma: [escala, dispersao] por mercado - quanto o numero de cada jogador
+    # varia de jogo para jogo (binomial negativa em vez de Poisson).
+    forma: dict[str, list[float]] = field(default_factory=dict)
+    ativos_forma: list[str] = field(default_factory=list)
+    brier_forma: dict[str, list[float]] = field(default_factory=dict)  # [sem, com] forma
 
     def mult(self, mercado: str, minuto: int) -> float:
         """Correccao aprendida; minuto 0 = antes do jogo (medida a parte)."""
@@ -449,6 +485,27 @@ class Medicao:
             return 1.0
         janela = 0 if minuto <= 0 else janela_de(minuto)
         return self.mults.get(mercado, {}).get(str(janela), 1.0)
+
+    def forma_de(self, mercado: str) -> tuple[float, float]:
+        if mercado not in self.ativos_forma:
+            return 1.0, 0.0
+        s, a = (self.forma.get(mercado) or [1.0, 0.0])[:2]
+        return float(s), float(a)
+
+    def aplicar(self, pj: "PrevJogador", minuto: int) -> "PrevJogador":
+        """Todas as correccoes da noite num jogador: o multiplicador da fase e a
+        forma (escala e dispersao). Guarda o que aplicou (pj.fator)."""
+        s, a = self.forma_de(pj.mercado)
+        f = self.mult(pj.mercado, minuto) * s
+        pj.lam *= f
+        pj.fator *= f
+        pj.disp = a
+        return pj
+
+    def prob(self, mercado: str, lam_bruto: float, minuto: int, k: int = 1) -> float:
+        """Probabilidade final (com todas as correccoes) a partir do lam bruto."""
+        s, a = self.forma_de(mercado)
+        return prob_ge(lam_bruto * self.mult(mercado, minuto) * s, k, a)
 
     def confiavel(self, mercado: str, p_min: float = 0.7) -> bool:
         """Os alertas so de jogador ligam quando, nas probabilidades altas, o que
@@ -507,15 +564,34 @@ def pares_da_bd(sess, agora: datetime | None = None, dias: int = 60) -> list[dic
     return out
 
 
-def _brier(regs: list[dict], mults: dict | None) -> float:
+def _brier(regs: list[dict], mults: dict | None, forma: tuple[float, float] = (1.0, 0.0)) -> float:
     if not regs:
         return 0.0
+    esc, a = forma
     s = 0.0
     for r in regs:
         k = (mults or {}).get(r["mercado"], {}).get(str(r["janela"]), 1.0)
-        p = _poisson_ge(r["lam"] * k, 1)
+        p = prob_ge(r["lam"] * k * esc, 1, a)
         s += (p - (1.0 if r["real"] >= 1 else 0.0)) ** 2
     return s / len(regs)
+
+
+_ESCALAS = tuple(round(0.4 + 0.1 * i, 2) for i in range(13))          # 0.4 .. 1.6
+_DISPERSOES = (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0)
+
+
+def _ajustar_forma(regs: list[dict], mults: dict | None) -> tuple[float, float]:
+    """(escala, dispersao) que minimizam o erro (Brier) de '+1 ate ao fim'.
+    Grelha larga e depois fina a volta da melhor."""
+    if not regs:
+        return 1.0, 0.0
+    melhor = min(((_brier(regs, mults, (s, a)), s, a) for s in _ESCALAS for a in _DISPERSOES))
+    _, s0, a0 = melhor
+    finas = [(s, a) for s in (round(s0 + d, 3) for d in (-0.06, -0.03, 0.0, 0.03, 0.06))
+             for a in (max(0.0, round(a0 + d, 3)) for d in (-0.2, -0.1, 0.0, 0.1, 0.2))
+             if s > 0]
+    _, s1, a1 = min((_brier(regs, mults, (s, a)), s, a) for s, a in finas)
+    return s1, a1
 
 
 def _treinar(regs: list[dict], k: float = 30.0) -> dict[str, dict[str, float]]:
@@ -550,10 +626,28 @@ def calcular(pares: list[dict], anterior: Medicao | None = None,
         if com <= sem * (1.0 + 0.01 if antes else 1.0 - 0.01):    # histerese
             med.ativos.append(m)
     med.mults = _treinar(regs)
+    # Forma (dispersao): aprende nos mais antigos por cima dos multiplicadores, so
+    # liga se errar menos nos mais recentes; os valores finais usam tudo.
+    for m in MERCADOS:
+        t_m = [r for r in teste if r["mercado"] == m]
+        tr_m = [r for r in treino if r["mercado"] == m]
+        if len(t_m) < 100 or len(tr_m) < 100:
+            continue
+        mults_m = m_treino if m in med.ativos else None
+        sem = _brier(t_m, mults_m)
+        com = _brier(t_m, mults_m, _ajustar_forma(tr_m, mults_m))
+        med.brier_forma[m] = [round(sem, 5), round(com, 5)]
+        antes = anterior is not None and m in anterior.ativos_forma
+        if com <= sem * (1.0 + 0.01 if antes else 1.0 - 0.01):    # histerese
+            med.ativos_forma.append(m)
+            s, a = _ajustar_forma([r for r in regs if r["mercado"] == m],
+                                  med.mults if m in med.ativos else None)
+            med.forma[m] = [s, a]
     for r in teste:
         k = med.mults.get(r["mercado"], {}).get(str(r["janela"]), 1.0) \
             if r["mercado"] in med.ativos else 1.0
-        p = _poisson_ge(r["lam"] * k, 1)
+        esc, a = med.forma_de(r["mercado"])
+        p = prob_ge(r["lam"] * k * esc, 1, a)
         for ini, fim in FAIXAS:
             if ini <= p < fim:
                 f = med.faixas.setdefault(r["mercado"], {}).setdefault(_faixa_nome(ini, fim),
@@ -588,7 +682,9 @@ def ler(path: Path | None = None) -> Medicao:
                        faixas={m: {k: Faixa(**v) for k, v in fs.items()}
                                for m, fs in d.get("faixas", {}).items()},
                        n_teste=d.get("n_teste", {}), brier=d.get("brier", {}),
-                       calculado_em=d.get("calculado_em", ""))
+                       calculado_em=d.get("calculado_em", ""),
+                       forma=d.get("forma", {}), ativos_forma=d.get("ativos_forma", []),
+                       brier_forma=d.get("brier_forma", {}))
     except (OSError, ValueError, TypeError):
         return Medicao()
 
@@ -619,5 +715,13 @@ def formatar(m: Medicao) -> str:
             mm = m.mults.get(mercado, {})
             mult = " · correccao: " + " ".join(f"{j}'×{v:.2f}" for j, v in
                                                sorted(mm.items(), key=lambda kv: int(kv[0])))
-        linhas.append(f"  {NOMES[mercado]} (+1 ate ao fim): {faixas} · {estado}{mult}")
+        forma = ""
+        if mercado in m.ativos_forma:
+            s, a = m.forma_de(mercado)
+            lam85 = -math.log(0.15)          # o que antes dava 85%
+            forma = (f" · forma: varia de jogo para jogo (dispersao {a:.2f}, escala ×{s:.2f}):"
+                     f" os antigos 85% passam a {prob_ge(lam85 * s, 1, a) * 100:.0f}%")
+        elif mercado in m.brier_forma:
+            forma = " · forma: Poisson chega (dispersao nao ajudou)"
+        linhas.append(f"  {NOMES[mercado]} (+1 ate ao fim): {faixas} · {estado}{mult}{forma}")
     return "\n".join(linhas)
