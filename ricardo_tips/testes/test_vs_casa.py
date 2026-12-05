@@ -142,3 +142,40 @@ def test_scanner_marca_as_dicas_novas(tmp_path):
     b = dict(_sug(1), prob_bruta=0.66)
     sc._gravar_novas([b], f)
     assert a.get("_novo") is True and not b.get("_novo")
+
+
+def _com_datas(pares):
+    for i, p in enumerate(pares):
+        p["ts"] = f"2026-11-{1 + i * 28 // len(pares):02d}T{i % 24:02d}:00:00"
+    return pares
+
+
+def test_juntos_so_nos_alertas_quando_ganha_nos_mais_recentes():
+    # A casa encolhe as probabilidades (sabe menos); nos com algum ruido: juntos e melhor
+    vs = vc.calcular(_com_datas(_pares(4000, nosso_ruido=0.08, casa_encolhe=0.5)))
+    t = vs.teste_mistura
+    assert t is not None and t["n"] == 1200
+    assert t["mistura"] < min(t["nos"], t["casa"]) and vs.mistura_valida
+    txt = vc.texto_alerta(vs, "cartoes", 1.85, 0.52, 0.68)
+    linha = [l for l in txt.splitlines() if l.startswith("🧮")]
+    assert linha and "Nos + casa juntos: *" in linha[0] and "a odd da casa:" in linha[0]
+    juntos = vs.prob_juntos(0.68, 0.52)
+    assert juntos is not None and 0.45 < juntos < 0.75     # a casa "encolhida": 52% ~ 49% reais
+    esperado = "✅ ha valor" if juntos * 1.85 > 1 else "⚠ sem valor a esta odd"
+    assert esperado in linha[0]
+    assert "✅ juntos e o melhor: vai nos alertas" in vc.formatar(vs)
+    lido_path = Path(__import__("tempfile").mkdtemp()) / "v.json"
+    vc.gravar(vs, lido_path)
+    assert vc.ler(lido_path).mistura_valida
+
+
+def test_juntos_fora_dos_alertas_sem_ganho_ou_sem_teste():
+    rnd = random.Random(3)
+    pares = _com_datas(_pares(3000, nosso_ruido=0.0, casa_encolhe=1.0))
+    for p in pares:            # o nosso modelo: ruido puro -> juntos nao ganha a casa
+        p["p_nos"] = rnd.uniform(0.2, 0.9)
+    vs = vc.calcular(pares)
+    assert not vs.mistura_valida and vs.prob_juntos(0.7, 0.5) is None
+    assert "🧮" not in vc.texto_alerta(vs, "cartoes", 1.85, 0.52, 0.68)
+    assert "fica fora dos alertas" in vc.formatar(vs)
+    assert not vc.VsCasa().mistura_valida

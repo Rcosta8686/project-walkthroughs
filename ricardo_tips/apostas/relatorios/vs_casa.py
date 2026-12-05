@@ -30,6 +30,7 @@ FAIXAS_DIF = ((-1.01, -0.03, "abaixo da casa"), (-0.03, 0.03, "igual a casa"),
               (0.03, 0.10, "3 a 10pp acima da casa"), (0.10, 1.01, "10pp+ acima da casa"))
 MIN_SEGMENTO = 30
 MIN_MISTURA = 200
+MIN_TESTE_MISTURA = 100
 _OPOSTO = {"over": "under", "under": "over", "sim": "nao", "nao": "sim"}
 
 
@@ -271,6 +272,23 @@ class VsCasa:
     segmentos: dict[str, dict[str, Segmento]] = field(default_factory=dict)  # mercado|todos
     mistura: Mistura | None = None
     calculado_em: str = ""
+    # A mistura aprendida nas dicas mais antigas, testada nas mais recentes:
+    # {"n", "nos", "casa", "mistura"} = erro (Brier) de cada um nesse teste.
+    teste_mistura: dict | None = None
+
+    @property
+    def mistura_valida(self) -> bool:
+        """So se usa nos alertas se, nas dicas que nao viu, errou menos do que nos
+        sozinhos E do que a casa sozinha."""
+        t = self.teste_mistura
+        if self.mistura is None or not t or t.get("n", 0) < MIN_TESTE_MISTURA:
+            return False
+        return t["mistura"] < min(t["nos"], t["casa"]) * (1 - 0.005)
+
+    def prob_juntos(self, p_nos: float, p_casa: float) -> float | None:
+        if not self.mistura_valida or self.mistura is None:
+            return None
+        return self.mistura.prob(p_nos, p_casa)
 
     def segmento(self, mercado: str, dif: float) -> tuple[str, Segmento] | None:
         """O grupo historico desta situacao: o do mercado se tiver casos, senao todos."""
@@ -293,7 +311,23 @@ def calcular(pares: list[dict], agora: datetime | None = None) -> VsCasa:
         for grupo in (p["mercado"], "todos"):
             vs.segmentos.setdefault(grupo, {}).setdefault(faixa, Segmento()).juntar(p)
     vs.mistura = ajustar_mistura(pares)
+    vs.teste_mistura = testar_mistura(pares)
     return vs
+
+
+def testar_mistura(pares: list[dict]) -> dict | None:
+    """Aprende a mistura nos 70% mais antigos e mede o erro nos 30% mais recentes."""
+    ordem = sorted(pares, key=lambda p: str(p.get("ts") or ""))
+    corte = int(len(ordem) * 0.7)
+    treino, teste = ordem[:corte], ordem[corte:]
+    mx = ajustar_mistura(treino)
+    if mx is None or len(teste) < MIN_TESTE_MISTURA:
+        return None
+    def brier(f) -> float:
+        return sum((f(p) - (1.0 if p["ganhou"] else 0.0)) ** 2 for p in teste) / len(teste)
+    return {"n": len(teste), "nos": round(brier(lambda p: p["p_nos"]), 5),
+            "casa": round(brier(lambda p: p["p_casa"]), 5),
+            "mistura": round(brier(lambda p: mx.prob(p["p_nos"], p["p_casa"])), 5)}
 
 
 def gravar(vs: VsCasa, path: Path | None = None) -> None:
@@ -303,7 +337,8 @@ def gravar(vs: VsCasa, path: Path | None = None) -> None:
              "por_mercado": {m: asdict(c) for m, c in vs.por_mercado.items()},
              "segmentos": {g: {f: asdict(s) for f, s in fs.items()}
                            for g, fs in vs.segmentos.items()},
-             "mistura": asdict(vs.mistura) if vs.mistura else None}
+             "mistura": asdict(vs.mistura) if vs.mistura else None,
+             "teste_mistura": vs.teste_mistura}
     path.write_text(json.dumps(dados, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
@@ -320,7 +355,7 @@ def ler(path: Path | None = None) -> VsCasa:
             segmentos={g: {f: Segmento(**s) for f, s in fs.items()}
                        for g, fs in d.get("segmentos", {}).items()},
             mistura=Mistura(**d["mistura"]) if d.get("mistura") else None,
-            calculado_em=d.get("calculado_em", ""))
+            calculado_em=d.get("calculado_em", ""), teste_mistura=d.get("teste_mistura"))
     except TypeError:
         return VsCasa()
 
@@ -349,6 +384,12 @@ def texto_alerta(vs: VsCasa, mercado: str, odd_casa: float, p_casa: float,
         txt += (f"\n📚 Quando estivemos {faixa_de(dif)}{' em ' + grupo if grupo else ''}: "
                 f"acertamos {_pct(seg.acerto)} (casa dava {_pct(seg.p_casa_media)}) · "
                 f"lucro {seg.roi * 100:+.0f}% a odd da casa em {seg.n} dicas")
+    juntos = vs.prob_juntos(p_nos, p_casa)
+    if juntos is not None and odd_casa > 1:
+        valor = juntos * odd_casa - 1
+        veredicto = "✅ ha valor" if valor > 0 else "⚠ sem valor a esta odd"
+        txt += (f"\n🧮 Nos + casa juntos: *{_pct(juntos)}* (odd justa {1 / juntos:.2f}) · "
+                f"a odd da casa: {valor * 100:+.0f}% · {veredicto}")
     return txt
 
 
@@ -376,6 +417,13 @@ def formatar(vs: VsCasa) -> str:
         prova = " 💎 lucro provado" if s.n >= 50 and s.roi_pior_caso > 0 else ""
         linhas.append(f"    {faixa}: acerto {_pct(s.acerto)} (casa dava {_pct(s.p_casa_media)}, "
                       f"nos {_pct(s.p_nos_media)}) · ROI {s.roi * 100:+.1f}% (n={s.n}){prova}")
+    t = vs.teste_mistura
+    if t:
+        estado = ("✅ juntos e o melhor: vai nos alertas (🧮)" if vs.mistura_valida
+                  else "ainda nao ganha aos dois: fica fora dos alertas")
+        linhas.append(f"  Teste nas {t['n']} dicas mais recentes (erro, mais baixo = melhor): "
+                      f"nos {t['nos']:.3f} · casa {t['casa']:.3f} · juntos {t['mistura']:.3f}"
+                      f" → {estado}")
     mx = vs.mistura
     if mx is None:
         linhas.append(f"  Mistura aprendida: precisa de {MIN_MISTURA}+ dicas (ha {g.n}).")
