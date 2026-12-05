@@ -576,10 +576,10 @@ def _brier(regs: list[dict], mults: dict | None, forma: tuple[float, float] = (1
     return s / len(regs)
 
 
-_ESCALAS = tuple(round(0.4 + 0.1 * i, 2) for i in range(13))          # 0.4 .. 1.6
-# Ate 10: nos dados de 04/12 os remates a baliza e os amarelos ficaram no limite
-# antigo (4.2), sinal de que o melhor estava mais acima.
-_DISPERSOES = (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.5, 7.5, 10.0)
+# Grelhas largas: nos dados de 04-05/12 a escala ficou no limite (1.66) nos tres
+# mercados e a dispersao dos amarelos tambem (10) - o melhor estava fora.
+_ESCALAS = tuple(round(0.4 + 0.2 * i, 2) for i in range(14))          # 0.4 .. 3.0
+_DISPERSOES = (0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.5, 7.5, 10.0, 14.0, 20.0)
 
 
 def _ajustar_forma(regs: list[dict], mults: dict | None) -> tuple[float, float]:
@@ -589,7 +589,7 @@ def _ajustar_forma(regs: list[dict], mults: dict | None) -> tuple[float, float]:
         return 1.0, 0.0
     melhor = min(((_brier(regs, mults, (s, a)), s, a) for s in _ESCALAS for a in _DISPERSOES))
     _, s0, a0 = melhor
-    finas = [(s, a) for s in (round(s0 + d, 3) for d in (-0.06, -0.03, 0.0, 0.03, 0.06))
+    finas = [(s, a) for s in (round(s0 + d, 3) for d in (-0.12, -0.06, 0.0, 0.06, 0.12))
              for a in (max(0.0, round(a0 * (1 + d), 3) if a0 else d) for d in
                        (-0.1, -0.05, 0.0, 0.05, 0.1))
              if s > 0]

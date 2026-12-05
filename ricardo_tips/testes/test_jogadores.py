@@ -425,3 +425,18 @@ def test_dispersao_muito_alta_nao_fica_presa_no_limite():
     assert "sot" in m.ativos_forma
     _, a = m.forma_de("sot")
     assert a > 4.5
+
+
+def test_escala_alta_nao_fica_presa_no_limite():
+    """Os jogadores fazem o dobro do que o lam bruto diz (nos dados reais a escala
+    ficou presa em 1.66 nos tres mercados)."""
+    pares = _pares_dispersos(n=4000, a=1.5, seed=9)
+    for r in pares:
+        r["lam"] /= 2.2          # o modelo bruto preve 2.2x menos do que acontece
+    m = jg.calcular(pares, agora=AGORA)
+    s, _ = m.forma_de("remates")
+    assert "remates" in m.ativos_forma
+    assert m.mult("remates", 62) * s > 1.8
+    for nome, f in m.faixas["remates"].items():
+        if f.n >= 60:
+            assert abs(f.p_media - f.real) < 0.07, (nome, f.p_media, f.real)
