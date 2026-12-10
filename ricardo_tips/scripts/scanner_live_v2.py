@@ -2793,14 +2793,18 @@ def _correr_ciclo(args) -> None:
                       f"(top {max_por_ciclo} do ranking)")
 
 
-_vigia_noite: dict[str, float] = {"visto": 0.0, "avisado": 0.0}
+_vigia_noite: dict[str, float] = {"visto": 0.0, "avisado": 0.0, "arranque": time.time()}
+ESPERA_APOS_ARRANQUE_S = 2 * 3600
 
 
 def _vigiar_noite() -> bool:
     """De hora a hora ve se a tarefa da noite correu; se falhou (30h sem
-    correr), avisa no Telegram, no maximo de 12 em 12 horas."""
+    correr), avisa no Telegram, no maximo de 12 em 12 horas. Depois de o PC ligar
+    espera 2 horas: o Windows corre logo a noite que faltou (StartWhenAvailable)."""
     from apostas.relatorios import saude_dados
     agora = time.time()
+    if agora - _vigia_noite["arranque"] < ESPERA_APOS_ARRANQUE_S:
+        return False
     if agora - _vigia_noite["visto"] < 3600:
         return False
     _vigia_noite["visto"] = agora

@@ -133,7 +133,7 @@ def test_scanner_avisa_no_maximo_de_12_em_12_horas(monkeypatch):
     monkeypatch.setattr(sd, "aviso_noite", lambda: "⚠ noite parada")
     relogio = [1_000_000.0]
     monkeypatch.setattr(sc.time, "time", lambda: relogio[0])
-    sc._vigia_noite.update(visto=0.0, avisado=0.0)
+    sc._vigia_noite.update(visto=0.0, avisado=0.0, arranque=relogio[0] - 3 * 3600)
     assert sc._vigiar_noite() is True and enviadas == ["⚠ noite parada"]
     relogio[0] += 600
     assert sc._vigiar_noite() is False                              # so de hora a hora
@@ -177,3 +177,31 @@ def test_horas_no_relogio_do_pc(monkeypatch, tmp_path):
     assert sd.local(datetime(2026, 11, 11, 23, 15)) == datetime(2026, 11, 12, 0, 15)
     sd.gravar_noite(AGORA - timedelta(hours=49), AGORA - timedelta(hours=48), 3, raiz=tmp_path)
     assert "nao corre desde 09/11 01:40" in sd.aviso_noite(AGORA, tmp_path)
+
+
+def test_pc_ligado_ha_pouco_nao_avisa_logo(monkeypatch):
+    """Depois de dias desligado o Windows corre a noite que faltou ao ligar: o scanner
+    espera 2 horas antes de dizer que a noite nao correu."""
+    import scanner_live_v2 as sc
+    enviadas = []
+    monkeypatch.setattr(sc, "telegram_cliente", lambda: SimpleNamespace(enviar=enviadas.append))
+    monkeypatch.setattr(sd, "aviso_noite", lambda: "⚠ noite parada")
+    relogio = [5_000_000.0]
+    monkeypatch.setattr(sc.time, "time", lambda: relogio[0])
+    sc._vigia_noite.update(visto=0.0, avisado=0.0, arranque=relogio[0])
+    assert sc._vigiar_noite() is False and enviadas == []
+    relogio[0] += 3600 * 2.1
+    assert sc._vigiar_noite() is True and len(enviadas) == 1
+    sc._vigia_noite.update(visto=0.0, avisado=0.0, arranque=0.0)
+
+
+def test_noite_recupera_os_dias_em_que_o_pc_esteve_desligado(tmp_path):
+    assert sd.dias_para_recuperar(3, AGORA, tmp_path) == 3            # sem registo
+    sd.gravar_noite(AGORA - timedelta(days=1, minutes=20), AGORA - timedelta(days=1), 5,
+                    raiz=tmp_path)
+    assert sd.dias_para_recuperar(3, AGORA, tmp_path) == 3            # noite normal
+    sd.gravar_noite(AGORA - timedelta(days=5, minutes=20), AGORA - timedelta(days=5), 5,
+                    raiz=tmp_path)
+    assert sd.dias_para_recuperar(3, AGORA, tmp_path) == 6            # 5 dias parado + 1
+    sd.gravar_noite(AGORA - timedelta(days=40), AGORA - timedelta(days=40), 5, raiz=tmp_path)
+    assert sd.dias_para_recuperar(3, AGORA, tmp_path) == 14           # no maximo 14

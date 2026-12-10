@@ -149,6 +149,7 @@ def test_script_corre_incremento_e_resolver(monkeypatch, capsys):
     from apostas.relatorios import saude_dados
     noites = []
     monkeypatch.setattr(saude_dados, "gravar_noite", lambda *a, **k: noites.append(a))
+    monkeypatch.setattr(saude_dados, "dias_para_recuperar", lambda d, agora: d)
     monkeypatch.setattr(sys, "argv", ["incremento_diario.py", "--dias", "2"])
     script.main()
     out = capsys.readouterr().out

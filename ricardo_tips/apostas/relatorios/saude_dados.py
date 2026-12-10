@@ -152,6 +152,21 @@ def gravar_noite(inicio: datetime, fim: datetime, jogos_novos: int, versao: str 
                             ensure_ascii=False), encoding="utf-8")
 
 
+DIAS_MAX_RECUPERAR = 14
+
+
+def dias_para_recuperar(dias_minimos: int, agora: datetime,
+                        raiz: Path | None = None) -> int:
+    """Quantos dias de jogos terminados a noite deve ir buscar: os pedidos (3) ou,
+    se o PC esteve desligado, desde a ultima noite que correu (+1 de folga, max 14)."""
+    import math
+    fim = _quando(ler_noite(raiz))
+    if fim is None:
+        return dias_minimos
+    parado = (agora - fim).total_seconds() / 86400
+    return max(dias_minimos, min(DIAS_MAX_RECUPERAR, math.ceil(parado) + 1))
+
+
 def ler_noite(raiz: Path | None = None) -> dict | None:
     try:
         return json.loads(caminho_noite(raiz).read_text(encoding="utf-8"))

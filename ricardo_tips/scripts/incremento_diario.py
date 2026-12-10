@@ -202,13 +202,19 @@ def main() -> None:
     # 4-5. Sofascore, com prazo (o Windows mata a tarefa as 4 horas).
     prazo.definir(datetime.now() + timedelta(hours=args.horas))
     agora = agora_utc()
+    # PC desligado uns dias: vai buscar desde a ultima noite que correu (max 14 dias).
+    from apostas.relatorios import saude_dados
+    dias = saude_dados.dias_para_recuperar(args.dias, agora)
+    if dias > args.dias:
+        print(f"\nO PC esteve parado: a ir buscar os jogos dos ultimos {dias} dias.")
+        log.info("Noite: PC esteve parado, a recuperar %d dias de jogos", dias)
     print(f"\nIncremento diario: jogos terminados desde "
-          f"{agora - timedelta(days=args.dias):%d/%m %H:%M} UTC\n")
+          f"{agora - timedelta(days=dias):%d/%m %H:%M} UTC\n")
     texto = ""
     novos = 0
     log.info("Noite: jogos terminados das ligas...")
     try:
-        resumo = incremento_diario.correr(dias=args.dias, agora=agora)
+        resumo = incremento_diario.correr(dias=dias, agora=agora)
         texto, novos = resumo.texto(), resumo.jogos_novos
         print("\n" + texto)
         log.info("Incremento diario: %s", texto.replace("\n", " | "))
@@ -221,7 +227,7 @@ def main() -> None:
 
     if not args.sem_resolver and not prazo.esgotado():
         import resolver_sugestoes_live
-        inicio = datetime(agora.year, agora.month, agora.day) - timedelta(days=args.dias)
+        inicio = datetime(agora.year, agora.month, agora.day) - timedelta(days=dias)
         print(f"\nA resolver alertas desde {inicio:%d/%m}...\n")
         _passo("resolver", lambda: resolver_sugestoes_live.resolver(desde=inicio))
 
